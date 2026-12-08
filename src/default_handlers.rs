@@ -3,7 +3,7 @@ use crate::*;
 use std::fs;
 use smashnet::curl::Curler;
 //use walkdir::*;
-use std::io::Read;
+use std::io::Write;
 use crate::response::{DirTree, PathEntry, PathList};
 
 fn readDirAll(dir: String, tree: &mut DirTree) {
@@ -148,8 +148,16 @@ pub fn unzip(context: &mut MessageContext) -> Result<String, String> {
     let count = zip.len();
 
     for file_no in 0..count {
-        let mut file = zip.by_index(file_no).unwrap();
-        if !file.is_file() {
+        let mut file = match zip.by_index(file_no) {
+            Ok(file) => file,
+            Err(e) => return Err(format!("could not read zip entry {}: {}", file_no, e))
+        };
+        let path = match file.enclosed_name() {
+            Some(name) => Path::new(&destination).join(name),
+            None => return Err(format!("zip entry has an unsafe path: {}", file.name()))
+        };
+        if file.is_dir() {
+            mkdir_p(&path)?;
             continue;
         }
 
@@ -158,25 +166,50 @@ pub fn unzip(context: &mut MessageContext) -> Result<String, String> {
             format!("{}", file.name()), 
             (file_no as f64)/(count as f64)));
         
-        let path = Path::new(&destination).join(file.name());
         if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent);
+            mkdir_p(parent)?;
         }
 
-        let mut file_data = vec![];
-        file.read_to_end(&mut file_data).unwrap();
-        std::fs::write(path, file_data).unwrap();
+        // stream to disk instead of reading entire files
+        let out = match std::fs::File::create(&path) {
+            Ok(f) => f,
+            Err(e) => return Err(format!("could not write {}: {}", path.display(), e))
+        };
+        let mut out = std::io::BufWriter::with_capacity(1 << 20, out);
+        if let Err(e) = std::io::copy(&mut file, &mut out).and_then(|_| out.flush()) {
+            return Err(format!("could not extract {}: {}", file.name(), e));
+        }
     }
 
     Ok("unzip succeeded".to_string())
 }
 
+/// std::fs::create_dir_all is unreliable on the Switch - manually create
+/// all missing directories in the path.
+fn mkdir_p(path: &Path) -> Result<(), String> {
+    let mut missing = Vec::new();
+    let mut cur = Some(path);
+    while let Some(p) = cur {
+        if p.as_os_str().is_empty() || p.exists() {
+            break;
+        }
+        missing.push(p);
+        cur = p.parent();
+    }
+    for p in missing.into_iter().rev() {
+        if let Err(e) = fs::create_dir(p) {
+            if !p.is_dir() {
+                return Err(format!("failed to create directory {}: {}", p.display(), e));
+            }
+        }
+    }
+    Ok(())
+}
+
 pub fn mkdir(context: &mut MessageContext) -> Result<String, String> {
     let dir = &context.arguments.as_ref().unwrap()[0];
-    return match std::fs::create_dir_all(dir) {
-        Ok(ok) => Ok(format!("{:?}", ok)),
-        Err(err) => Ok(format!("{:?}", err)),
-    };
+    mkdir_p(Path::new(dir))?;
+    Ok("directory now exists.".to_string())
 }
 
 pub fn list_all_files(context: &mut MessageContext) -> Result<String, String> {
